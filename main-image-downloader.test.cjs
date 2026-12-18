@@ -2112,3 +2112,38 @@ test('Temu store follows recycled goods until it reaches the announced total', a
   assert.match(button.textContent, /已打包 6 张/);
   assert.deepEqual((await inspectZip(h.saved[0].blob)).names.sort(), ['temu_1.jpg', 'temu_2.jpg', 'temu_3.jpg', 'temu_4.jpg', 'temu_5.jpg', 'temu_6.jpg']);
 });
+
+test('Temu store ignores the search-box catalog count and stops at no more products', async () => {
+  const image = id => ({ dataset: {}, currentSrc: `https://img.kwcdn.com/product/end${id}.jpg`, closest: () => null });
+  const imgs = [image('1'), image('2')];
+  let clicks = 0;
+  const more = { textContent: '查看更多', click() { clicks += 1; } };
+  const root = {
+    textContent: '没有更多商品',
+    children: [{}, {}],
+    firstElementChild: {
+      innerText: '3324 商品',
+      querySelector: selector => selector === '[role="button"]' ? {} : null,
+    },
+    querySelector(selector) {
+      if (String(selector).startsWith('.js-goods-list img')) return imgs[0];
+      if (String(selector).includes('[role="button"]')) return more;
+      return null;
+    },
+    querySelectorAll: selector => selector === 'img[data-js-main-img="true"]' ? imgs : [],
+  };
+  const h = createPanelHarness('https://www.temu.com/mall.html?mall_id=3324', {
+    querySelector: selector => {
+      if (selector === 'h1') return { textContent: 'Ended Shop' };
+      if (selector === 'input') return { placeholder: '搜索全部3,324件商品' };
+      return null;
+    },
+    querySelectorAll: selector => selector === '.mainContent' ? [root] : [],
+  });
+  const button = h.dock.children[1].action.querySelector('[data-temu-image-download]');
+  await button.click();
+  assert.equal(clicks, 0);
+  assert.doesNotMatch(button.textContent, /3324|3,324/);
+  assert.match(button.textContent, /已打包 2 张/);
+  assert.deepEqual((await inspectZip(h.saved[0].blob)).names.sort(), ['temu_end1.jpg', 'temu_end2.jpg']);
+});

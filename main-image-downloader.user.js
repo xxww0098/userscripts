@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         跨平台商品主图下载
 // @namespace    local.multi-platform.main-image-download
-// @version      1.7.7
+// @version      1.7.8
 // @description  批量下载 Temu、Amazon、Wildberries、Ozon、Pinterest、花瓣、小红书，以及 tulai 支持的网页图片
 // @updateURL    https://cdn.jsdelivr.net/gh/xxww0098/userscripts@main/main-image-downloader.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/xxww0098/userscripts@main/main-image-downloader.user.js
@@ -829,26 +829,14 @@
         return false;
       }
 
-      function listedTotal() {
-        const chunks = [];
-        const header = storeRoot()?.firstElementChild?.innerText;
-        if (header) chunks.push(header);
-        for (const input of document.querySelectorAll?.('input') || []) {
-          if (input?.placeholder) chunks.push(input.placeholder);
-          const label = input?.getAttribute?.('aria-label');
-          if (label) chunks.push(label);
+      function listFinished() {
+        const scopes = document.querySelectorAll?.('.mainContent') || [];
+        const list = scopes.length ? scopes : [document.body];
+        for (const scope of list) {
+          const text = `${scope?.innerText || scope?.textContent || ''}`;
+          if (/没有更多商品|没有更多产品|no more products|no more items/i.test(text)) return true;
         }
-        const sample = `${document.body?.innerText || ''}`.slice(0, 8000);
-        if (sample) chunks.push(sample);
-        const combined = chunks.join('\n');
-        const searchAll = combined.match(/搜索全部\s*([\d,]+)\s*件/);
-        if (searchAll) return Number(searchAll[1].replace(/,/g, ''));
-        let total = 0;
-        for (const match of combined.matchAll(/(?:^|[^\d,])([\d,]{1,9})\s*(?:商品|products?|items?)\b/gi)) {
-          const value = Number(match[1].replace(/,/g, ''));
-          if (value > total) total = value;
-        }
-        return total;
+        return false;
       }
 
       function revealList(root) {
@@ -1187,13 +1175,12 @@
             };
             while (!stop && !abandoned && pending.size < maxItems) {
               if (storeBlocked()) { blocked = true; break; }
-              const announced = isStore ? listedTotal() : 0;
-              if (announced && pending.size >= announced) break;
+              if (listFinished()) break;
               root = isStore ? storeRoot() : document;
               absorb(root);
-              if ((announced && pending.size >= announced) || pending.size >= maxItems) break;
+              if (pending.size >= maxItems || listFinished()) break;
               const more = root ? findMore(root, isListing || isStore) : null;
-              if (!root || (!more && !(isStore && announced > pending.size))) {
+              if (!root || !more) {
                 if (challengeOpen()) {
                   const paused = await pauseForChallenge(pending.size);
                   if (paused === 'stop') break;
@@ -1202,11 +1189,10 @@
                 break;
               }
               const before = pending.size;
-              const progress = announced ? `${pending.size}/${announced}` : String(pending.size);
-              button.textContent = `${fromResume && pending.size ? '继续加载' : (isStore ? '正在加载店铺商品' : '正在加载更多商品')}（${progress}，点击停止）`;
-              if (more) more.click();
+              button.textContent = `${fromResume && pending.size ? '继续加载' : (isStore ? '正在加载店铺商品' : '正在加载更多商品')}（${pending.size}，点击停止）`;
+              more.click();
               revealList(root);
-              const deadline = Date.now() + (more ? 20000 : 8000);
+              const deadline = Date.now() + 20000;
               let outcome = 'stall';
               let challenged = false;
               while (!stop && !abandoned) {
@@ -1217,17 +1203,17 @@
                   outcome = 'blocked';
                   break;
                 }
+                if (listFinished()) { outcome = 'done'; break; }
                 root = isStore ? storeRoot() || root : document;
                 absorb(root);
                 if (pending.size > before) { outcome = 'grew'; break; }
                 if (challengeOpen()) {
                   if (!challenged) checkpoint();
                   challenged = true;
-                  button.textContent = `请完成安全验证，通过后自动继续（已加载 ${pending.size}${announced ? `/${announced}` : ''}，点击停止）`;
+                  button.textContent = `请完成安全验证，通过后自动继续（已加载 ${pending.size}，点击停止）`;
                   continue;
                 }
                 if (challenged) { outcome = 'retry'; break; }
-                if (!more) revealList(root);
                 if (Date.now() >= deadline) break;
               }
               if (stop || abandoned || outcome === 'blocked') break;
@@ -1241,8 +1227,6 @@
 
             root = isStore ? storeRoot() : document;
             const images = root ? root.querySelectorAll(imageSelector) : [];
-            const announced = isStore ? listedTotal() : 0;
-            if (announced && pending.size < Math.min(announced, maxItems)) incomplete = true;
             let unavailable = 0;
             for (const image of images) {
               const info = parseTemuImage(image);
