@@ -2073,3 +2073,42 @@ test('Temu packs images already loaded when the store becomes unavailable', asyn
   assert.equal(emptyBtn.textContent, '该店铺目前无法使用');
   assert.equal(empty.saved.length, 0);
 });
+
+test('Temu store follows recycled goods until it reaches the announced total', async () => {
+  const image = id => ({
+    dataset: { tooltip: `goodsImage-${id}` },
+    currentSrc: `https://img.kwcdn.com/product/${id}.jpg`,
+    closest(selector) { return String(selector).includes('goodsImage') ? this : null; },
+  });
+  const pages = [['1', '2'], ['3', '4'], ['5', '6']];
+  let page = 0;
+  let visible = pages[0].map(image);
+  const more = {
+    textContent: '查看更多',
+    click() {
+      page += 1;
+      if (pages[page]) visible = pages[page].map(image);
+    },
+  };
+  const root = {
+    children: [{}, {}],
+    firstElementChild: {
+      innerText: '6 商品',
+      querySelector: selector => selector === '[role="button"]' ? {} : null,
+    },
+    querySelector(selector) {
+      if (String(selector).startsWith('.js-goods-list img')) return visible[0];
+      if (String(selector).includes('[role="button"]')) return page >= 2 ? null : more;
+      return null;
+    },
+    querySelectorAll: selector => selector === 'img[data-js-main-img="true"]' ? visible : [],
+  };
+  const h = createPanelHarness('https://www.temu.com/mall.html?mall_id=3324', {
+    querySelector: selector => selector === 'h1' ? { textContent: 'Recycled Shop' } : null,
+    querySelectorAll: selector => selector === '.mainContent' ? [root] : [],
+  });
+  const button = h.dock.children[1].action.querySelector('[data-temu-image-download]');
+  await button.click();
+  assert.match(button.textContent, /已打包 6 张/);
+  assert.deepEqual((await inspectZip(h.saved[0].blob)).names.sort(), ['temu_1.jpg', 'temu_2.jpg', 'temu_3.jpg', 'temu_4.jpg', 'temu_5.jpg', 'temu_6.jpg']);
+});

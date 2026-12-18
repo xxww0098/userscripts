@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         跨平台商品主图下载
 // @namespace    local.multi-platform.main-image-download
-// @version      1.7.6
+// @version      1.7.7
 // @description  批量下载 Temu、Amazon、Wildberries、Ozon、Pinterest、花瓣、小红书，以及 tulai 支持的网页图片
 // @updateURL    https://cdn.jsdelivr.net/gh/xxww0098/userscripts@main/main-image-downloader.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/xxww0098/userscripts@main/main-image-downloader.user.js
@@ -829,6 +829,38 @@
         return false;
       }
 
+      function listedTotal() {
+        const chunks = [];
+        const header = storeRoot()?.firstElementChild?.innerText;
+        if (header) chunks.push(header);
+        for (const input of document.querySelectorAll?.('input') || []) {
+          if (input?.placeholder) chunks.push(input.placeholder);
+          const label = input?.getAttribute?.('aria-label');
+          if (label) chunks.push(label);
+        }
+        const sample = `${document.body?.innerText || ''}`.slice(0, 8000);
+        if (sample) chunks.push(sample);
+        const combined = chunks.join('\n');
+        const searchAll = combined.match(/搜索全部\s*([\d,]+)\s*件/);
+        if (searchAll) return Number(searchAll[1].replace(/,/g, ''));
+        let total = 0;
+        for (const match of combined.matchAll(/(?:^|[^\d,])([\d,]{1,9})\s*(?:商品|products?|items?)\b/gi)) {
+          const value = Number(match[1].replace(/,/g, ''));
+          if (value > total) total = value;
+        }
+        return total;
+      }
+
+      function revealList(root) {
+        const list = root?.querySelector?.('.js-goods-list');
+        for (let node = list; node && node !== document.body; node = node.parentElement) {
+          if (node.scrollHeight > node.clientHeight + 20) node.scrollTop = node.scrollHeight;
+        }
+        try { list?.lastElementChild?.scrollIntoView?.({ block: 'end' }); } catch { /* the card may already have been removed */ }
+        const scrolling = document.scrollingElement || document.documentElement;
+        window.scrollTo?.({ top: scrolling?.scrollHeight || 0, behavior: 'instant' });
+      }
+
       function readResume() {
         const raw = safeStorageGet(resumeKey);
         if (!raw) return null;
@@ -1155,45 +1187,50 @@
             };
             while (!stop && !abandoned && pending.size < maxItems) {
               if (storeBlocked()) { blocked = true; break; }
+              const announced = isStore ? listedTotal() : 0;
+              if (announced && pending.size >= announced) break;
               root = isStore ? storeRoot() : document;
-              const count = root?.querySelectorAll?.(imageSelector)?.length || 0;
-              const more = root ? findMore(root, isListing) : null;
-              if (!root || !more) {
+              absorb(root);
+              if ((announced && pending.size >= announced) || pending.size >= maxItems) break;
+              const more = root ? findMore(root, isListing || isStore) : null;
+              if (!root || (!more && !(isStore && announced > pending.size))) {
                 if (challengeOpen()) {
-                  const paused = await pauseForChallenge(pending.size || count);
+                  const paused = await pauseForChallenge(pending.size);
                   if (paused === 'stop') break;
                   continue;
                 }
                 break;
               }
-              if (count >= maxItems) break;
-              button.textContent = `${fromResume && pending.size ? '继续加载' : (isStore ? '正在加载店铺商品' : '正在加载更多商品')}（${Math.max(count, pending.size)}，点击停止）`;
-              more.click();
-              const deadline = Date.now() + 20000;
+              const before = pending.size;
+              const progress = announced ? `${pending.size}/${announced}` : String(pending.size);
+              button.textContent = `${fromResume && pending.size ? '继续加载' : (isStore ? '正在加载店铺商品' : '正在加载更多商品')}（${progress}，点击停止）`;
+              if (more) more.click();
+              revealList(root);
+              const deadline = Date.now() + (more ? 20000 : 8000);
               let outcome = 'stall';
               let challenged = false;
               while (!stop && !abandoned) {
                 await wait(300);
                 if (storeBlocked()) {
                   blocked = true;
-                  button.textContent = `店铺无法使用，准备保存已加载的 ${Math.max(count, pending.size)} 张`;
+                  button.textContent = `店铺无法使用，准备保存已加载的 ${pending.size} 张`;
                   outcome = 'blocked';
                   break;
                 }
-                root = isStore ? storeRoot() : document;
-                const next = root?.querySelectorAll?.(imageSelector)?.length || 0;
-                if (root && next > count) { outcome = 'grew'; break; }
+                root = isStore ? storeRoot() || root : document;
+                absorb(root);
+                if (pending.size > before) { outcome = 'grew'; break; }
                 if (challengeOpen()) {
                   if (!challenged) checkpoint();
                   challenged = true;
-                  button.textContent = `请完成安全验证，通过后自动继续（已加载 ${Math.max(count, pending.size)}，点击停止）`;
+                  button.textContent = `请完成安全验证，通过后自动继续（已加载 ${pending.size}${announced ? `/${announced}` : ''}，点击停止）`;
                   continue;
                 }
                 if (challenged) { outcome = 'retry'; break; }
+                if (!more) revealList(root);
                 if (Date.now() >= deadline) break;
               }
               if (stop || abandoned || outcome === 'blocked') break;
-              absorb(root);
               checkpoint();
               if (outcome === 'stall') {
                 if (isStore) incomplete = true;
@@ -1204,8 +1241,8 @@
 
             root = isStore ? storeRoot() : document;
             const images = root ? root.querySelectorAll(imageSelector) : [];
-            const totalText = isStore && root?.firstElementChild?.innerText.match(/^\s*([\d,]+)\s*(?:商品|products?|items?)/i);
-            if (totalText && images.length < Number(totalText[1].replace(/,/g, ''))) incomplete = true;
+            const announced = isStore ? listedTotal() : 0;
+            if (announced && pending.size < Math.min(announced, maxItems)) incomplete = true;
             let unavailable = 0;
             for (const image of images) {
               const info = parseTemuImage(image);
