@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         跨平台商品主图下载
 // @namespace    local.multi-platform.main-image-download
-// @version      1.7.8
+// @version      1.7.9
 // @description  批量下载 Temu、Amazon、Wildberries、Ozon、Pinterest、花瓣、小红书，以及 tulai 支持的网页图片
 // @updateURL    https://cdn.jsdelivr.net/gh/xxww0098/userscripts@main/main-image-downloader.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/xxww0098/userscripts@main/main-image-downloader.user.js
@@ -9,6 +9,9 @@
 // @match        http://*/*
 // @noframes
 // @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_deleteValue
 // @grant        unsafeWindow
 // @connect      kwcdn.com
 // @connect      media-amazon.com
@@ -802,21 +805,65 @@
         return /\/bgn_(?:verification|no_access)(?:\.html)?(?:\/|$)/i.test(url.pathname || '');
       }
 
+      function isShown(node) {
+        if (!node || node.hidden) return false;
+        const hidden = node.getAttribute?.('hidden');
+        if (hidden != null && hidden !== 'false') return false;
+        if (node.getAttribute?.('aria-hidden') === 'true') return false;
+        const style = node.style;
+        if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+        if (typeof node.getBoundingClientRect === 'function') {
+          const rect = node.getBoundingClientRect();
+          if (rect && rect.width === 0 && rect.height === 0) return false;
+        }
+        return true;
+      }
+
+      function challengeCopy(node) {
+        const text = `${node?.getAttribute?.('aria-label') || ''} ${node?.textContent || ''}`.replace(/\s+/g, ' ').trim();
+        if (!text) return false;
+        const sample = text.length > 160 ? text.slice(0, 160) : text;
+        return /security verification|安全验证|请完成验证|请进行验证|滑动即可完成拼图|拖动滑块|向右滑动/i.test(sample);
+      }
+
+      function insideAssistant(node) {
+        for (let el = node?.parentElement; el; el = el.parentElement) {
+          if (typeof el.className === 'string' && /(^|\s)mi-(?:dock|hint)(?:\s|$)/.test(el.className)) return true;
+        }
+        return false;
+      }
+
+      // Hidden captcha iframes stay in the page after the slider is solved.
+      // Only a visible challenge should pause the load.
+      function sliderCopyVisible() {
+        const root = document.body;
+        if (!root || typeof document.createTreeWalker !== 'function' || typeof NodeFilter === 'undefined') return false;
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        let node;
+        let steps = 0;
+        while ((node = walker.nextNode()) && steps < 20000) {
+          steps += 1;
+          if (insideAssistant(node)) continue;
+          const text = node.textContent?.replace(/\s+/g, ' ').trim() || '';
+          if (!text || text.length > 80) continue;
+          if (/滑动即可完成拼图|请向右滑动|向右拖动滑块|拖动滑块完成拼图/.test(text)) return true;
+        }
+        return false;
+      }
+
       function challengeOpen() {
         try {
           if (isVerification(new URL(location.href))) return true;
         } catch { /* location can disappear while the document is unloading */ }
         for (const frame of document.querySelectorAll?.('iframe') || []) {
-          if (/bgn_verification|captcha|security-verification/i.test(`${frame.getAttribute?.('src') || ''}`)) return true;
+          const src = `${frame.getAttribute?.('src') || ''} ${frame.src || ''}`;
+          if (/bgn_verification|captcha|security-verification/i.test(src) && isShown(frame)) return true;
         }
-        const nodes = document.querySelectorAll?.('[role="dialog"], [role="heading"], h1, h2') || [];
+        const nodes = document.querySelectorAll?.('[role="dialog"], [role="alertdialog"], [role="heading"], h1, h2') || [];
         for (const node of nodes) {
-          const text = `${node.getAttribute?.('aria-label') || ''} ${node.textContent || ''}`.replace(/\s+/g, ' ').trim();
-          if (!text) continue;
-          const sample = text.length > 160 ? text.slice(0, 160) : text;
-          if (sample.length <= 160 && /security verification|安全验证|请完成验证|请进行验证/i.test(sample)) return true;
+          if (isShown(node) && challengeCopy(node)) return true;
         }
-        return false;
+        return sliderCopyVisible();
       }
 
       function storeBlocked() {
@@ -849,14 +896,36 @@
         window.scrollTo?.({ top: scrolling?.scrollHeight || 0, behavior: 'instant' });
       }
 
+      function readResumeRaw() {
+        const fromPage = safeStorageGet(resumeKey);
+        if (fromPage) return fromPage;
+        try {
+          if (typeof GM_getValue === 'function') {
+            const saved = GM_getValue(resumeKey, '');
+            if (typeof saved === 'string' && saved) return saved;
+          }
+        } catch { /* the grant is absent in the test harness */ }
+        return null;
+      }
+
+      function writeResumeRaw(value) {
+        safeStorageSet(resumeKey, value);
+        try { if (typeof GM_setValue === 'function') GM_setValue(resumeKey, value); } catch { /* same as above */ }
+      }
+
+      function clearResumeRaw() {
+        safeStorageRemove(resumeKey);
+        try { if (typeof GM_deleteValue === 'function') GM_deleteValue(resumeKey); } catch { /* same as above */ }
+      }
+
       function readResume() {
-        const raw = safeStorageGet(resumeKey);
+        const raw = readResumeRaw();
         if (!raw) return null;
         try {
           const data = JSON.parse(raw);
           if (!data || typeof data.key !== 'string' || !Array.isArray(data.items)) return null;
           if (!Number.isFinite(data.savedAt) || Date.now() - data.savedAt > resumeTtl) {
-            safeStorageRemove(resumeKey);
+            clearResumeRaw();
             return null;
           }
           const items = [];
@@ -876,7 +945,7 @@
       }
 
       function writeResume(key, maxItems, items) {
-        safeStorageSet(resumeKey, JSON.stringify({
+        writeResumeRaw(JSON.stringify({
           key,
           maxItems: Number.isFinite(maxItems) ? maxItems : null,
           savedAt: Date.now(),
@@ -1173,6 +1242,25 @@
               }
               return 'stop';
             };
+            const waitForList = async () => {
+              const deadline = Date.now() + 30000;
+              while (!stop && !abandoned && Date.now() < deadline) {
+                if (storeBlocked()) return 'blocked';
+                if (challengeOpen()) {
+                  const paused = await pauseForChallenge(pending.size);
+                  if (paused === 'stop') return 'stop';
+                  continue;
+                }
+                if (listFinished()) return 'done';
+                root = isStore ? storeRoot() : document;
+                absorb(root);
+                if (root && findMore(root, isListing || isStore)) return 'ready';
+                button.textContent = `验证已通过，正在恢复列表（已加载 ${pending.size}，点击停止）`;
+                await wait(300);
+              }
+              return stop || abandoned ? 'stop' : 'stall';
+            };
+            let recovering = fromResume;
             while (!stop && !abandoned && pending.size < maxItems) {
               if (storeBlocked()) { blocked = true; break; }
               if (listFinished()) break;
@@ -1181,9 +1269,16 @@
               if (pending.size >= maxItems || listFinished()) break;
               const more = root ? findMore(root, isListing || isStore) : null;
               if (!root || !more) {
-                if (challengeOpen()) {
-                  const paused = await pauseForChallenge(pending.size);
-                  if (paused === 'stop') break;
+                if (challengeOpen()) recovering = true;
+                if (recovering) {
+                  const status = await waitForList();
+                  if (status === 'blocked') { blocked = true; break; }
+                  if (status === 'stop' || status === 'done') break;
+                  if (status === 'stall') {
+                    if (isStore) incomplete = true;
+                    break;
+                  }
+                  recovering = false;
                   continue;
                 }
                 break;
@@ -1203,22 +1298,29 @@
                   outcome = 'blocked';
                   break;
                 }
-                if (listFinished()) { outcome = 'done'; break; }
-                root = isStore ? storeRoot() || root : document;
-                absorb(root);
-                if (pending.size > before) { outcome = 'grew'; break; }
                 if (challengeOpen()) {
                   if (!challenged) checkpoint();
                   challenged = true;
+                  recovering = true;
                   button.textContent = `请完成安全验证，通过后自动继续（已加载 ${pending.size}，点击停止）`;
                   continue;
                 }
+                root = isStore ? storeRoot() || root : document;
+                absorb(root);
+                if (pending.size > before) { outcome = 'grew'; break; }
+                if (listFinished()) { outcome = 'done'; break; }
                 if (challenged) { outcome = 'retry'; break; }
                 if (Date.now() >= deadline) break;
               }
               if (stop || abandoned || outcome === 'blocked') break;
               checkpoint();
+              if (outcome === 'grew' || outcome === 'done') recovering = false;
+              else if (outcome === 'retry') recovering = true;
               if (outcome === 'stall') {
+                if (recovering) {
+                  recovering = false;
+                  continue;
+                }
                 if (isStore) incomplete = true;
                 break;
               }
@@ -1299,7 +1401,8 @@
             running = false;
             if (hideHook) window.removeEventListener?.('pagehide', hideHook);
             if (activeRun === token) activeRun = 0;
-            if (!keepResume && runToken === token) safeStorageRemove(resumeKey);
+            if (abandoned) keepResume = true;
+            if (!keepResume && runToken === token) clearResumeRaw();
           }
         });
         return dispose;
@@ -1319,6 +1422,11 @@
       }
       if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
         window.addEventListener('popstate', updateRoute);
+        window.addEventListener('pageshow', event => {
+          if (!event?.persisted) return;
+          lastUrl = '';
+          updateRoute();
+        });
       }
       updateRoute();
     })();

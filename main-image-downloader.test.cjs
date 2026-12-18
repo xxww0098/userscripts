@@ -704,8 +704,9 @@ function createPanelHarness(pageUrl, opts = {}) {
     scrollY: 0,
     scrollTo: opts.scrollTo ? (arg => opts.scrollTo(arg, browserWindow)) : (({ top }) => { browserWindow.scrollY = top; }),
     getComputedStyle: node => ({ overflowY: node.style?.overflowY || 'visible' }),
-    addEventListener() {},
+    addEventListener(type, fn) { listeners.push({ type, fn }); },
   };
+  const listeners = [];
 
   vm.runInNewContext(script, {
     URL: MockURL,
@@ -748,7 +749,7 @@ function createPanelHarness(pageUrl, opts = {}) {
   });
 
   const dock = body.children[0];
-  return { dock, body, head, saved, calls, storage, location: locationProxy, scrollingElement };
+  return { dock, body, head, saved, calls, storage, location: locationProxy, scrollingElement, listeners };
 }
 
 function makeAmazonSearchCard(asin, imgId, extraText = '', className = '') {
@@ -2018,6 +2019,123 @@ test('Temu keeps loading after a security check, including a verification-page d
   assert.equal(navH.saved.length, 1);
   assert.deepEqual((await inspectZip(navH.saved[0].blob)).names.sort(), ['temu_c0.jpg', 'temu_c1.jpg', 'temu_c2.jpg', 'temu_c3.jpg']);
   assert.equal(navH.storage.has('temu-image-resume'), false);
+});
+
+test('Temu continues after the visible slider is solved even if a hidden verification frame remains', async () => {
+  const image = src => ({ dataset: {}, currentSrc: src, closest: () => null });
+  const imgs = [image('https://img.kwcdn.com/product/s0.jpg'), image('https://img.kwcdn.com/product/s1.jpg')];
+  let showSlider = true;
+  const slider = {
+    textContent: '滑动即可完成拼图',
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ width: 280, height: 40 }),
+  };
+  const hiddenFrame = {
+    style: { display: 'none' },
+    getAttribute: name => name === 'src' ? '/bgn_verification.html?from=mall' : null,
+    getBoundingClientRect: () => ({ width: 0, height: 0 }),
+  };
+  const more = {
+    textContent: '查看更多',
+    click() {
+      if (showSlider) return;
+      imgs.push(image('https://img.kwcdn.com/product/s2.jpg'), image('https://img.kwcdn.com/product/s3.jpg'));
+    },
+  };
+  const root = {
+    children: [{}, {}],
+    firstElementChild: {
+      querySelector: selector => selector === '[role="button"]' ? {} : null,
+    },
+    querySelector(selector) {
+      if (String(selector).startsWith('.js-goods-list img')) return imgs[0];
+      if (String(selector).includes('[role="button"]')) return imgs.length >= 4 ? null : more;
+      return null;
+    },
+    querySelectorAll: selector => selector === 'img[data-js-main-img="true"]' ? imgs : [],
+  };
+  const h = createPanelHarness('https://www.temu.com/mall.html?mall_id=16802638027', {
+    querySelector: selector => selector === 'h1' ? { textContent: 'Slider Shop' } : null,
+    querySelectorAll(selector) {
+      if (selector === '.mainContent') return [root];
+      if (selector === 'iframe') return [hiddenFrame];
+      if (String(selector).includes('dialog') || String(selector).includes('heading')) return showSlider ? [slider] : [];
+      return [];
+    },
+  });
+  const button = h.dock.children[1].action.querySelector('[data-temu-image-download]');
+  const job = button.click();
+  let seen = '';
+  for (let i = 0; i < 50; i++) {
+    seen = button.textContent;
+    if (/安全验证/.test(seen)) break;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.match(seen, /请完成安全验证，通过后自动继续/);
+  showSlider = false;
+  const finished = await Promise.race([
+    job.then(() => 'done'),
+    new Promise(resolve => setTimeout(() => resolve('timeout'), 3000)),
+  ]);
+  assert.equal(finished, 'done');
+  assert.deepEqual((await inspectZip(h.saved[0].blob)).names.sort(), ['temu_s0.jpg', 'temu_s1.jpg', 'temu_s2.jpg', 'temu_s3.jpg']);
+});
+
+test('Temu resumes loading when the list paints after the verification page returns', async () => {
+  const image = src => ({ dataset: {}, currentSrc: src, closest: () => null });
+  const mall = 'https://www.temu.com/mall.html?mall_id=16802638027';
+  const imgs = [image('https://img.kwcdn.com/product/r0.jpg'), image('https://img.kwcdn.com/product/r1.jpg')];
+  let ready = true;
+  let clicks = 0;
+  const more = {
+    textContent: '查看更多',
+    click() {
+      if (!ready) return;
+      clicks += 1;
+      if (clicks === 1) imgs.push(image('https://img.kwcdn.com/product/r2.jpg'));
+      else if (clicks === 2) {
+        h.location.href = 'https://www.temu.com/bgn_verification.html?verifyCode=1';
+        options.observers.forEach(fn => fn());
+      } else imgs.push(image('https://img.kwcdn.com/product/r3.jpg'));
+    },
+  };
+  const root = {
+    children: [{}, {}],
+    firstElementChild: {
+      querySelector: selector => selector === '[role="button"]' ? {} : null,
+    },
+    querySelector(selector) {
+      if (!ready) return null;
+      if (String(selector).startsWith('.js-goods-list img')) return imgs[0];
+      if (String(selector).includes('[role="button"]')) return imgs.length >= 4 ? null : more;
+      return null;
+    },
+    querySelectorAll: selector => !ready || selector !== 'img[data-js-main-img="true"]' ? [] : imgs,
+  };
+  const options = {
+    observers: [],
+    querySelector: selector => selector === 'h1' ? { textContent: 'Return Shop' } : null,
+    querySelectorAll: selector => selector === '.mainContent' ? [root] : [],
+  };
+  const h = createPanelHarness(mall, options);
+  const button = h.body.children[0].children[1].action.querySelector('[data-temu-image-download]');
+  await button.click();
+  assert.equal(JSON.parse(h.storage.get('temu-image-resume')).items.length, 3);
+
+  ready = false;
+  h.location.href = mall;
+  h.listeners.find(item => item.type === 'pageshow').fn({ persisted: true });
+  let text = '';
+  for (let i = 0; i < 80 && !/正在恢复列表/.test(text); i++) {
+    text = h.body.querySelector('[data-temu-image-download]')?.textContent || '';
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.match(text, /正在恢复列表/);
+  ready = true;
+  for (let i = 0; i < 80 && !h.saved.length; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(h.saved.length, 1);
+  assert.deepEqual((await inspectZip(h.saved[0].blob)).names.sort(), ['temu_r0.jpg', 'temu_r1.jpg', 'temu_r2.jpg', 'temu_r3.jpg']);
+  assert.equal(h.storage.has('temu-image-resume'), false);
 });
 
 test('Temu packs images already loaded when the store becomes unavailable', async () => {
