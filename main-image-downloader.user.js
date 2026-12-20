@@ -3,6 +3,7 @@
 // @namespace    local.multi-platform.main-image-download
 // @version      1.7.9
 // @description  批量下载 Temu、Amazon、Wildberries、Ozon、Pinterest、花瓣、小红书，以及 tulai 支持的网页图片
+// @license      LicenseRef-MITNC-1.0
 // @updateURL    https://cdn.jsdelivr.net/gh/xxww0098/userscripts@main/main-image-downloader.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/xxww0098/userscripts@main/main-image-downloader.user.js
 // @match        https://*/*

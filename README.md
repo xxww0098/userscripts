@@ -1,5 +1,7 @@
 # 篡改猴脚本
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](./LICENSE)
+
 ## 跨平台商品主图下载
 
 在篡改猴里打开下面的地址安装。之后篡改猴会按脚本里的 `@version` 检查更新。
